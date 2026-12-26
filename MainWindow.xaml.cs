@@ -1,7 +1,10 @@
 using System;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using System.Globalization;
@@ -74,6 +77,7 @@ namespace BearsAdaClock
         {
             try
             {
+                SavePosition();
                 Settings.Default.DigitSize = DigitSize;
                 Settings.Default.DateSize = DateSize;
                 Settings.Default.DayOfWeekSize = DayOfWeekSize;
@@ -84,8 +88,6 @@ namespace BearsAdaClock
                 Settings.Default.DayOfWeekFormat = DayOfWeekFormat;
                 Settings.Default.DisplayMode = DisplayMode;
                 Settings.Default.ShowSeconds = ShowSeconds;
-                Settings.Default.WindowLeft = this.Left;
-                Settings.Default.WindowTop = this.Top;
                 Settings.Default.Save();
             }
             catch (Exception ex)
@@ -137,25 +139,26 @@ namespace BearsAdaClock
         {
             try
             {
-                var workingArea = SystemParameters.WorkArea;
-                Logger.Info($"PositionWindow - WorkArea L={workingArea.Left} T={workingArea.Top} R={workingArea.Right} B={workingArea.Bottom}; Stored L={Settings.Default.WindowLeft} T={Settings.Default.WindowTop}");
-                if (Settings.Default.WindowLeft >= 0 && Settings.Default.WindowTop >= 0)
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                string savedMonitor = Settings.Default.WindowMonitor;
+                var screen = string.IsNullOrEmpty(savedMonitor)
+                    ? null
+                    : System.Windows.Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName == savedMonitor);
+                Logger.Info($"PositionWindow - Stored monitor='{savedMonitor}' offset=({Settings.Default.WindowOffsetX},{Settings.Default.WindowOffsetY}) found={screen != null}");
+
+                if (screen != null)
                 {
-                    if (Settings.Default.WindowLeft >= workingArea.Left &&
-                        Settings.Default.WindowLeft < workingArea.Right - 100 &&
-                        Settings.Default.WindowTop >= workingArea.Top &&
-                        Settings.Default.WindowTop < workingArea.Bottom - 50)
-                    {
-                        this.Left = Settings.Default.WindowLeft;
-                        this.Top = Settings.Default.WindowTop;
-                        Logger.Info($"PositionWindow - Using stored position L={this.Left} T={this.Top}");
-                        return;
-                    }
+                    var area = screen.WorkingArea;
+                    int x = Math.Clamp(area.Left + (int)Settings.Default.WindowOffsetX, area.Left, area.Right - 50);
+                    int y = Math.Clamp(area.Top + (int)Settings.Default.WindowOffsetY, area.Top, area.Bottom - 50);
+                    MoveWindowTo(hwnd, x, y);
+                    Logger.Info($"PositionWindow - Using stored position on '{savedMonitor}' x={x} y={y}");
+                    return;
                 }
-                this.Left = workingArea.Right - this.ActualWidth - 64;
-                this.Top = workingArea.Top + 64;
-                Logger.Info($"PositionWindow - Using default position L={this.Left} T={this.Top}");
-                SaveSettings();
+
+                MoveToDefaultPosition(hwnd);
+                if (string.IsNullOrEmpty(savedMonitor))
+                    SaveSettings();
             }
             catch (Exception ex)
             {
@@ -163,6 +166,70 @@ namespace BearsAdaClock
                 this.WindowStartupLocation = WindowStartupLocation.CenterScreen;
             }
         }
+
+        private void MoveToDefaultPosition(IntPtr hwnd)
+        {
+            var area = System.Windows.Forms.Screen.PrimaryScreen!.WorkingArea;
+            int width = TryGetWindowRect(out NativeRect rect) ? rect.Right - rect.Left : (int)this.ActualWidth;
+            double scale = PresentationSource.FromVisual(this)?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+            int margin = (int)(64 * scale);
+            MoveWindowTo(hwnd, area.Right - width - margin, area.Top + margin);
+            Logger.Info($"PositionWindow - Using default position on primary monitor x={area.Right - width - margin} y={area.Top + margin}");
+        }
+
+        private void EnsureWindowOnScreen()
+        {
+            if (!TryGetWindowRect(out NativeRect rect)) return;
+            var bounds = new System.Drawing.Rectangle(rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
+            bool onScreen = System.Windows.Forms.Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(bounds));
+            if (!onScreen)
+            {
+                Logger.Info("EnsureWindowOnScreen - window is off all monitors; moving to default position");
+                MoveToDefaultPosition(new WindowInteropHelper(this).Handle);
+                SavePosition();
+            }
+        }
+
+        private void SavePosition()
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero || !TryGetWindowRect(out NativeRect rect)) return;
+            var screen = System.Windows.Forms.Screen.FromHandle(hwnd);
+            Settings.Default.WindowMonitor = screen.DeviceName;
+            Settings.Default.WindowOffsetX = rect.Left - screen.WorkingArea.Left;
+            Settings.Default.WindowOffsetY = rect.Top - screen.WorkingArea.Top;
+        }
+
+        private bool TryGetWindowRect(out NativeRect rect)
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            rect = default;
+            return hwnd != IntPtr.Zero && GetWindowRect(hwnd, out rect);
+        }
+
+        private static void MoveWindowTo(IntPtr hwnd, int x, int y)
+        {
+            SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out NativeRect lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
 
         private void Timer_Tick(object? sender, EventArgs e)
         {
@@ -390,17 +457,7 @@ namespace BearsAdaClock
         {
             UpdateDisplay();
             SaveSettings();
-            this.Dispatcher.BeginInvoke(new Action(() => {
-                var workingArea = SystemParameters.WorkArea;
-                if (this.Left < workingArea.Left - this.ActualWidth + 50 ||
-                    this.Left > workingArea.Right - 50 ||
-                    this.Top < workingArea.Top - this.ActualHeight + 50 ||
-                    this.Top > workingArea.Bottom - 50)
-                {
-                    this.Left = workingArea.Right - this.ActualWidth - 64;
-                    this.Top = workingArea.Top + 64;
-                }
-            }), System.Windows.Threading.DispatcherPriority.Loaded);
+            this.Dispatcher.BeginInvoke(new Action(EnsureWindowOnScreen), System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
         protected override void OnClosed(EventArgs e)
